@@ -1,0 +1,70 @@
+name: Phát hành bản Việt hóa
+
+on:
+  push:
+    branches: [main]
+    paths: ['v*.pak']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-pak
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Kiểm tra và phát hành gói PAK mới
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          shopt -s nullglob
+          packages=(v*.pak)
+          if (( ${#packages[@]} == 0 )); then
+            echo 'Chưa có gói PAK nào trong thư mục gốc.'
+            exit 0
+          fi
+
+          asset='pakchunk99999-ViMod-WindowsClient_99_P.pak'
+          target=$(git rev-parse HEAD)
+          staging=$(mktemp -d)
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$staging/releases.json"
+
+          while IFS= read -r package; do
+            version=${package%.pak}
+            if [[ ! "$version" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*))?$ || ! -s "$package" ]]; then
+              echo "::error::Gói PAK sai tên hoặc rỗng: $package"
+              exit 1
+            fi
+            digest=$(sha256sum -- "$package" | cut -d ' ' -f1)
+            marker="<!-- auto-pak-sha256:$digest -->"
+            existing=$(jq -c --arg tag "$version" 'first(.[][] | select(.tag_name == $tag)) // {}' "$staging/releases.json")
+
+            if [[ "$existing" == '{}' ]]; then
+              printf 'Bản Việt hóa Silver Palace cho Windows. Tải file .pak trong mục **Assets** và giữ nguyên tên file.\n\n**SHA-256**\n\n%s\n\n%s\n' "$digest" "$marker" > "$staging/notes.md"
+              gh release create "$version" --draft --target "$target" --title "Silver Palace Việt hóa $version" --notes-file "$staging/notes.md"
+            elif [[ $(jq -r .draft <<< "$existing") == false ]]; then
+              if ! jq -e --arg asset "$asset" --arg digest "sha256:$digest" '.assets | any(.name == $asset and .digest == $digest and .state == "uploaded")' <<< "$existing" >/dev/null; then
+                echo "::error::File đã phát hành tại $version khác gói trong repository. Hãy dùng số phiên bản mới."
+                exit 1
+              fi
+              echo "$version đã phát hành và có SHA-256 trùng khớp."
+              continue
+            elif [[ $(jq -r '.body // ""' <<< "$existing") != *"$marker"* ]]; then
+              echo "::error::Đã có bản nháp $version của gói khác."
+              exit 1
+            fi
+
+            cp -- "$package" "$staging/$asset"
+            gh release upload "$version" "$staging/$asset" --clobber
+            gh release edit "$version" --draft=false
+          done < <(printf '%s\n' "${packages[@]}" | sort -V)
